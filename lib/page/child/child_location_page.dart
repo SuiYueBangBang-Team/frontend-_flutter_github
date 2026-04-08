@@ -1,15 +1,16 @@
 import 'package:flutter/material.dart';
 import 'dart:async';
-import '../../utils/api_client.dart'; // 💡 引入真实请求客户端
+import '../../utils/api_client.dart'; //  引入真实请求客户端
+import 'dart:math';
 
-// 💡 引入基础地图库与工具
+//  引入基础地图库与工具
 import 'package:flutter_baidu_mapapi_base/flutter_baidu_mapapi_base.dart'; //
 import 'package:flutter_baidu_mapapi_map/flutter_baidu_mapapi_map.dart'; //
 
-// 💡 使用这个标准的包引入，它完美兼容最新版的所有接口
+//  使用这个标准的包引入，它完美兼容最新版的所有接口
 import 'package:flutter_bmflocation/flutter_bmflocation.dart';
 import 'package:permission_handler/permission_handler.dart'; // 用于申请定位权限
-
+import 'package:flutter_compass/flutter_compass.dart';
 
 class ChildLocationPage extends StatefulWidget {
   const ChildLocationPage({super.key});
@@ -23,12 +24,16 @@ class _ChildLocationPageState extends State<ChildLocationPage> {
   bool isLoading = true;
   bool _isTrackingLocked = false;
   String? selectedDeviceId;
-  // 💡 新增：百度地图控制器
+  // 新增：百度地图控制器
   BMFMapController? myMapController;
+  StreamSubscription<CompassEvent>? _compassSubscription;
 
   // 初始化定位插件类
   final LocationFlutterPlugin _locationPlugin = LocationFlutterPlugin(); //
   bool _isFirstLocation = true; // 用于首次定位时移动地图视角
+
+  // 新增：用于记录最新的设备朝向
+  double _deviceHeading = 0.0;
 
 // 请求定位权限
   Future<void> _requestPermissionAndLocate() async {
@@ -49,6 +54,19 @@ class _ChildLocationPageState extends State<ChildLocationPage> {
       debugPrint("📌 定位流程 1: 正在设置隐私政策...");
       _locationPlugin.setAgreePrivacy(true);
 
+      // 💡 核心替换：抛弃百度的残缺罗盘，使用专业的 flutter_compass 监听方向
+      _compassSubscription = FlutterCompass.events?.listen((CompassEvent event) {
+        if (!mounted) return;
+        if (event.heading != null) {
+          // 这个插件太贴心了，直接返回 0~360 的标准角度，完全不需要换算公式！
+          double heading = event.heading!;
+          if (heading < 0) heading += 360; // 兼容极个别机型返回负数的情况
+
+          _deviceHeading = heading;
+          _updateNativeUserLocation(); // 直接通知百度地图图层旋转
+        }
+      });
+
       debugPrint("📌 定位流程 2: 正在初始化参数...");
       BaiduLocationAndroidOption androidOption = BaiduLocationAndroidOption(
         locationMode: BMFLocationMode.hightAccuracy,
@@ -61,7 +79,7 @@ class _ChildLocationPageState extends State<ChildLocationPage> {
 
       debugPrint("📌 定位流程 3: 正在注册定位回调...");
       _locationPlugin.seriesLocationCallback(callback: (BaiduLocation result) {
-        // 💡 无论成功失败，只要百度给回应了，就会打印这句话
+        // 无论成功失败，只要百度给回应了，就会打印这句话
         debugPrint("📍 百度定位回调到达! 错误码=${result.errorCode}, 经度=${result.longitude}, 纬度=${result.latitude}");
 
         if (!mounted) return;
@@ -70,7 +88,10 @@ class _ChildLocationPageState extends State<ChildLocationPage> {
             myLocation['lat'] = result.latitude!;
             myLocation['lng'] = result.longitude!;
           });
-          _updateMapOverlays();
+
+          // 替换：每次位置移动时，也更新原生定位图层
+          _updateNativeUserLocation();
+
           if (_isFirstLocation && myMapController != null && !_isTrackingLocked) {
             myMapController?.setCenterCoordinate(
                 BMFCoordinate(result.latitude!, result.longitude!), true);
@@ -82,6 +103,9 @@ class _ChildLocationPageState extends State<ChildLocationPage> {
       debugPrint("📌 定位流程 4: 发送启动定位指令...");
       await _locationPlugin.startLocation();
       debugPrint("📌 定位流程 5: 启动指令发送成功，等待百度回调...");
+
+      // 正式开启硬件朝向监听
+      await _locationPlugin.startUpdatingHeading();
 
     } catch (e) {
       debugPrint("❌ 定位流程发生异常: $e");
@@ -108,10 +132,12 @@ class _ChildLocationPageState extends State<ChildLocationPage> {
     _realtimeTimer?.cancel();
     // 停止定位，防止内存泄漏
     _locationPlugin.stopLocation(); // [cite: 20]
+    // 💡 核心替换：取消新的罗盘监听
+    _compassSubscription?.cancel();
     super.dispose();
   }
 
-  // 💡 真实接口：获取已绑定的长辈设备列表
+  // 真实接口：获取已绑定的长辈设备列表
   Future<void> _fetchLocationData() async {
     setState(() => isLoading = true);
 
@@ -172,19 +198,10 @@ class _ChildLocationPageState extends State<ChildLocationPage> {
   }
 
 
-// 💡 核心新增：绘制真实地图覆盖物
+// 绘制真实地图覆盖物
   void _updateMapOverlays() {
     if (myMapController == null) return;
     myMapController?.cleanAllMarkers(); // 清除旧图标
-
-    // 1. 绘制“我”的位置
-    BMFMarker myMarker = BMFMarker(
-      position: BMFCoordinate(myLocation['lat']!, myLocation['lng']!),
-      title: "我的位置",
-      // ⚠️ 必须提供本地资源图作 Marker
-      icon: "assets/icons/my_location.png",
-    );
-    myMapController?.addMarker(myMarker);
 
     // 2. 绘制长辈设备的位置
     for (var device in boundDevices) {
@@ -200,7 +217,24 @@ class _ChildLocationPageState extends State<ChildLocationPage> {
     }
   }
 
-  // 💡 真实接口：绑定设备弹窗
+  // 专门用于高频更新原生定位图层（自带极度平滑的方向旋转动画）
+  void _updateNativeUserLocation() {
+    if (myMapController == null || myLocation['lat'] == null) return;
+
+    BMFLocation location = BMFLocation(
+        coordinate: BMFCoordinate(myLocation['lat']!, myLocation['lng']!));
+    // 传入我们捕捉到的设备朝向
+    BMFHeading heading = BMFHeading(trueHeading: _deviceHeading);
+
+    BMFUserLocation userLocation = BMFUserLocation(
+      location: location,
+      heading: heading,
+    );
+    // 直接推给原生层，完全不需要触发 setState 重新渲染整个页面
+    myMapController?.updateLocationData(userLocation);
+  }
+
+  // 真实接口：绑定设备弹窗
   void _showBindDeviceDialog() {
     final TextEditingController phoneController = TextEditingController();
     final TextEditingController codeController = TextEditingController();
@@ -243,7 +277,7 @@ class _ChildLocationPageState extends State<ChildLocationPage> {
                           )
                       ),
                       const SizedBox(width: 10),
-                      // 💡 发送验证码按钮
+                      // 发送验证码按钮
                       SizedBox(
                         height: 55,
                         child: ElevatedButton(
@@ -285,7 +319,7 @@ class _ChildLocationPageState extends State<ChildLocationPage> {
               ),
               actions: [
                 TextButton(onPressed: () => Navigator.pop(context), child: const Text("取消")),
-                // 💡 确认绑定按钮
+                //  确认绑定按钮
                 ElevatedButton(
                   onPressed: isBinding ? null : () async {
                     if (phoneController.text.isEmpty || codeController.text.isEmpty) {
@@ -344,6 +378,8 @@ class _ChildLocationPageState extends State<ChildLocationPage> {
                   onTap: () => ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("切换地图图层"))),
                 ),
                 const SizedBox(height: 12),
+
+
                 _buildMapControlButton(
                   icon: _isTrackingLocked ? Icons.navigation_rounded : Icons.near_me_outlined,
                   color: _isTrackingLocked ? Colors.blueAccent : Colors.black87,
@@ -351,6 +387,7 @@ class _ChildLocationPageState extends State<ChildLocationPage> {
                     setState(() {
                       _isTrackingLocked = !_isTrackingLocked;
                     });
+                    
                   },
                 ),
               ],
@@ -433,7 +470,15 @@ class _ChildLocationPageState extends State<ChildLocationPage> {
           return;
         }
         setState(() => selectedDeviceId = device['id']);
+        _isTrackingLocked = true; // 💡 点击长辈设备时，自动开启视角锁定
+        // 💡 修复核心：点击后立刻让地图中心平移过去，不用再等10秒定时器！
+        if (myMapController != null && device['lat'] != null && device['lng'] != null) {
+          myMapController?.setCenterCoordinate(
+              BMFCoordinate(device['lat']!, device['lng']!), true);
+        }
       },
+
+
       child: Container(
         color: isSelected ? Colors.blue.withOpacity(0.05) : Colors.transparent,
         padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 15),
@@ -517,6 +562,19 @@ class _ChildLocationPageState extends State<ChildLocationPage> {
       child: BMFMapWidget(
         onBMFMapCreated: (controller) {
           myMapController = controller;
+
+          // 💡 核心新增：开启并定制官方定位图层
+          myMapController?.showUserLocation(true);
+          BMFUserLocationDisplayParam displayParam = BMFUserLocationDisplayParam(
+            locationViewImage: 'assets/icons/my_location.png', // 依然使用你的图标
+            enableDirection: true, // 允许方向旋转
+            isAccuracyCircleShow: false, // 隐藏默认的淡蓝色精度圈
+          // 💡 修复报错的核心：补齐这几个被底层强依赖的默认参数，防止底层强解包抛出空指针
+            userTrackingMode: BMFUserTrackingMode.None,
+            locationViewHierarchy: BMFLocationViewHierarchy.LOCATION_VIEW_HIERARCHY_TOP,
+          );
+          myMapController?.updateLocationViewWithParam(displayParam);
+
           _updateMapOverlays(); // 地图初始化完毕，立刻执行一次标注绘制
         },
         mapOptions: mapOptions, //
